@@ -30,6 +30,19 @@ const maxMediumintUnsigned int32 = 16777215
 
 type TimezoneConversion struct {
 	ToTimezone string
+	// FromUTC is set for TIMESTAMP -> DATETIME conversion. Binlog TIMESTAMP values are
+	// formatted in UTC (see binlog reader TimestampStringLocation) and DML events are applied
+	// with session time_zone '+00:00', so they must be converted to the applier time zone
+	// before being written into a DATETIME column.
+	FromUTC bool
+}
+
+// PreparedToken returns the SQL token wrapping a prepared-statement placeholder.
+func (tc *TimezoneConversion) PreparedToken() string {
+	if tc.FromUTC {
+		return fmt.Sprintf("convert_tz(?, '%s', '%s')", "+00:00", tc.ToTimezone)
+	}
+	return fmt.Sprintf("convert_tz(?, '%s', '%s')", tc.ToTimezone, "+00:00")
 }
 
 type CharacterSetConversion struct {
@@ -224,6 +237,10 @@ func (cl *ColumnList) GetColumnType(columnName string) ColumnType {
 
 func (cl *ColumnList) SetConvertDatetimeToTimestamp(columnName string, toTimezone string) {
 	cl.GetColumn(columnName).timezoneConversion = &TimezoneConversion{ToTimezone: toTimezone}
+}
+
+func (cl *ColumnList) SetConvertTimestampToDatetime(columnName string, toTimezone string) {
+	cl.GetColumn(columnName).timezoneConversion = &TimezoneConversion{ToTimezone: toTimezone, FromUTC: true}
 }
 
 func (cl *ColumnList) HasTimezoneConversion(columnName string) bool {

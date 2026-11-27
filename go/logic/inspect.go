@@ -196,6 +196,9 @@ func (isp *Inspector) inspectOriginalAndGhostTables() (err error) {
 		if column.Name == mappedColumn.Name && column.Type == sql.DateTimeColumnType && mappedColumn.Type == sql.TimestampColumnType {
 			isp.migrationContext.MappedSharedColumns.SetConvertDatetimeToTimestamp(column.Name, isp.migrationContext.ApplierTimeZone)
 		}
+		if column.Name == mappedColumn.Name && column.Type == sql.TimestampColumnType && mappedColumn.Type == sql.DateTimeColumnType {
+			isp.migrationContext.MappedSharedColumns.SetConvertTimestampToDatetime(column.Name, isp.migrationContext.ApplierTimeZone)
+		}
 		if column.Name == mappedColumn.Name && column.Type == sql.EnumColumnType && mappedColumn.Charset != "" {
 			isp.migrationContext.MappedSharedColumns.SetEnumToTextConversion(column.Name)
 			isp.migrationContext.MappedSharedColumns.SetEnumValues(column.Name, column.EnumValues)
@@ -211,7 +214,7 @@ func (isp *Inspector) inspectOriginalAndGhostTables() (err error) {
 			continue
 		}
 		if isp.migrationContext.MappedSharedColumns.HasTimezoneConversion(column.Name) {
-			return fmt.Errorf("no support at this time for converting a column from DATETIME to TIMESTAMP that is also part of the chosen unique key. Column: %s, key: %s", column.Name, isp.migrationContext.UniqueKey.Name)
+			return fmt.Errorf("no support at this time for converting a column between DATETIME and TIMESTAMP that is also part of the chosen unique key. Column: %s, key: %s", column.Name, isp.migrationContext.UniqueKey.Name)
 		}
 	}
 

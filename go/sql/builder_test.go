@@ -1126,3 +1126,37 @@ func TestCheckpointQueryBuilder(t *testing.T) {
 	require.Equal(t, normalizeQuery(expected), normalizeQuery(query))
 	require.Equal(t, []interface{}{"mona", "mascot", int8(-17), "anothername", "anotherposition", int8(-2)}, uniqueKeyArgs)
 }
+
+func TestBuildDMLQueryTimezoneConversion(t *testing.T) {
+	databaseName := "mydb"
+	tableName := "tbl"
+	tableColumns := NewColumnList([]string{"id", "created_at", "updated_at"})
+	sharedColumns := NewColumnList([]string{"id", "created_at", "updated_at"})
+	uniqueKeyColumns := NewColumnList([]string{"id"})
+	mappedColumns := NewColumnList([]string{"id", "created_at", "updated_at"})
+	// created_at: DATETIME -> TIMESTAMP (existing behavior), updated_at: TIMESTAMP -> DATETIME
+	mappedColumns.SetConvertDatetimeToTimestamp("created_at", "+09:00")
+	mappedColumns.SetConvertTimestampToDatetime("updated_at", "+09:00")
+	args := []interface{}{3, "2026-11-21 10:00:00", "2026-11-21 01:00:00"}
+	{
+		builder, err := NewDMLInsertQueryBuilder(databaseName, tableName, tableColumns, sharedColumns, mappedColumns)
+		require.NoError(t, err)
+		query, _, err := builder.BuildQuery(args)
+		require.NoError(t, err)
+		expected := `
+			insert /* gh-ost mydb.tbl */ ignore
+				into mydb.tbl
+					(id, created_at, updated_at)
+				values
+					(?, convert_tz(?, '+09:00', '+00:00'), convert_tz(?, '+00:00', '+09:00'))
+		`
+		require.Equal(t, normalizeQuery(expected), normalizeQuery(query))
+	}
+	{
+		builder, err := NewDMLUpdateQueryBuilder(databaseName, tableName, tableColumns, sharedColumns, mappedColumns, uniqueKeyColumns)
+		require.NoError(t, err)
+		query, _, err := builder.BuildQuery(args, args)
+		require.NoError(t, err)
+		require.Contains(t, normalizeQuery(query), normalizeQuery("set id=?, created_at=convert_tz(?, '+09:00', '+00:00'), updated_at=convert_tz(?, '+00:00', '+09:00')"))
+	}
+}
