@@ -53,7 +53,7 @@ type BinlogSyncerConfig struct {
 	RawModeEnabled bool
 
 	// If not nil, use the provided tls.Config to connect to the database using TLS/SSL.
-	TLSConfig *tls.Config
+	TLSConfig *tls.Config `json:"-"`
 
 	// Use replication.Time structure for timestamp and datetime.
 	// We will use Local location for timestamp and UTC location for datetime.
@@ -79,8 +79,69 @@ type BinlogSyncerConfig struct {
 	// FloatWithTrailingZero structure for floats.
 	UseFloatWithTrailingZero bool
 
+	// RenderJSONAsMySQLText, when true, makes the JSONB decoder emit text
+	// that is faithful to each value's original JSONB type tag where the
+	// JSON text grammar can express it. The default decode->json.Marshal
+	// path is lossy (see the "not ..." notes below), which matters when
+	// replaying the output back into a MySQL JSON column.
+	//
+	// Per-tag behaviour:
+	//   - JSONB_DOUBLE 1.0 renders as "1.0" (not "1", unless
+	//     UseFloatWithTrailingZero is set), so MySQL re-stores it as
+	//     JSONB_DOUBLE rather than JSONB_INT.
+	//   - JSONB_OPAQUE NEWDECIMAL renders as an unquoted number (not a
+	//     quoted string, unless UseDecimal and
+	//     decimal.MarshalJSONWithoutQuotes are both set).
+	//   - JSONB_OPAQUE DATE renders as "YYYY-MM-DD" (not the legacy
+	//     "YYYY-MM-DD 00:00:00.000000").
+	//   - JSONB_OPAQUE values of unrecognised inner types render as
+	//     "base64:typeN:<b64>" (not the raw payload bytes, with invalid
+	//     UTF-8 replaced by U+FFFD). mysqld differs in two cases: it
+	//     breaks the base64 with a newline every 76 characters, and it
+	//     prints a VAR_STRING (type 253) payload as a plain string.
+	//   - Object key order is preserved from the JSONB stream
+	//     (length-then-bytes) instead of the lexicographic order Go maps
+	//     produce, matching MySQL's own text output.
+	//
+	// Re-inserting the text can change JSONB types and values. MySQL's
+	// own JSON text has the same limits, apart from the two opaque cases
+	// above. Changes include:
+	//   - NEWDECIMAL loses its type, precision and scale, since JSON text
+	//     has no decimal literal. A value with a positive scale becomes
+	//     DOUBLE (1.50 becomes 1.5), and a scale-0 value becomes INTEGER,
+	//     UNSIGNED INTEGER or DOUBLE by its range. Conversion to DOUBLE
+	//     can round the value.
+	//   - Opaque DATE, TIME, DATETIME and TIMESTAMP values become STRING.
+	//   - Other opaque values become the STRING "base64:typeN:<b64>".
+	//   - INTEGER or UNSIGNED INTEGER is chosen by value: a signed value
+	//     above 4294967295 becomes UNSIGNED INTEGER, and an unsigned value
+	//     up to 4294967295 becomes INTEGER.
+	//   - Some MySQL versions, 8.4.8 among them, parse some doubles back
+	//     an ulp or two off (MySQL bug reports #116160 and #112904).
+	//
+	// Opaque values come only from SQL values such as DECIMAL, DATE or
+	// BLOB, e.g. JSON_OBJECT('v', 1.5), where 1.5 is a DECIMAL literal.
+	// JSON inserted as text contains none.
+	//
+	// Other notes:
+	//   - UseDecimal and UseFloatWithTrailingZero have no effect on JSON
+	//     columns when this is enabled (the renderer always emits
+	//     MySQL-style text).
+	//   - Only applies to JSON columns; non-JSON DECIMAL/DATE/etc. columns
+	//     are unaffected.
+	RenderJSONAsMySQLText bool
+
 	// RecvBufferSize sets the size in bytes of the operating system's receive buffer associated with the connection.
 	RecvBufferSize int
+
+	// ReadAheadBufferSize enables transport-independent packet read-ahead when
+	// positive. Zero (the default) or negative values keep synchronous reads.
+	// TLS and plaintext use the same queue and ordered parser. This limits the
+	// charged packet capacity in queued/consumed batches, not total process RSS:
+	// one pending batch is outside the budget, and an oversized packet is
+	// admitted alone. Parsed events retained downstream are not covered.
+	// Semi-sync keeps synchronous reads to preserve packet sequence/ACK ownership.
+	ReadAheadBufferSize int
 
 	// master heartbeat period
 	HeartbeatPeriod time.Duration
@@ -112,17 +173,17 @@ type BinlogSyncerConfig struct {
 
 	// Option function is used to set outside of BinlogSyncerConfig， between mysql connection and COM_REGISTER_SLAVE
 	// For MariaDB: slave_gtid_ignore_duplicates、skip_replication、slave_until_gtid
-	Option func(*client.Conn) error
+	Option func(*client.Conn) error `json:"-"`
 
 	// Set Logger
 	Logger *slog.Logger
 
 	// Set Dialer
-	Dialer client.Dialer
+	Dialer client.Dialer `json:"-"`
 
-	RowsEventDecodeFunc func(*RowsEvent, []byte) error
+	RowsEventDecodeFunc func(*RowsEvent, []byte) error `json:"-"`
 
-	TableMapOptionalMetaDecodeFunc func([]byte) error
+	TableMapOptionalMetaDecodeFunc func([]byte) error `json:"-"`
 
 	DiscardGTIDSet bool
 
@@ -136,12 +197,13 @@ type BinlogSyncerConfig struct {
 
 	// PayloadDecoderConcurrency is used to control concurrency for decoding TransactionPayloadEvent.
 	// Default 0,  this will be set to GOMAXPROCS.
+	// Negative values are invalid and are treated as 0 (GOMAXPROCS).
 	PayloadDecoderConcurrency int
 
 	// SynchronousEventHandler is used for synchronous event handling.
 	// This should not be used together with StartBackupWithHandler.
 	// If this is not nil, GetEvent does not need to be called.
-	SynchronousEventHandler EventHandler
+	SynchronousEventHandler EventHandler `json:"-"`
 }
 
 // EventHandler defines the interface for processing binlog events.
@@ -211,6 +273,7 @@ func NewBinlogSyncer(cfg BinlogSyncerConfig) *BinlogSyncer {
 	b.parser.SetTimestampStringLocation(b.cfg.TimestampStringLocation)
 	b.parser.SetUseDecimal(b.cfg.UseDecimal)
 	b.parser.SetUseFloatWithTrailingZero(b.cfg.UseFloatWithTrailingZero)
+	b.parser.SetRenderJSONAsMySQLText(b.cfg.RenderJSONAsMySQLText)
 	b.parser.SetVerifyChecksum(b.cfg.VerifyChecksum)
 	b.parser.SetPayloadDecoderConcurrency(cfg.PayloadDecoderConcurrency)
 	b.parser.SetRowsEventDecodeFunc(b.cfg.RowsEventDecodeFunc)
@@ -248,7 +311,7 @@ func (b *BinlogSyncer) close() {
 		if err := b.c.SetReadDeadline(utils.Now().Add(100 * time.Millisecond)); err != nil {
 			b.cfg.Logger.Warn("could not set read deadline, closing connection to unblock reader",
 				slog.Any("error", err))
-			if err := b.c.Close(); err != nil {
+			if err := b.c.Conn.Conn.Close(); err != nil {
 				b.cfg.Logger.Warn("could not close connection", slog.Any("error", err))
 			}
 		}
@@ -267,6 +330,11 @@ func (b *BinlogSyncer) close() {
 	}
 
 	b.wg.Wait()
+
+	// evict the parser's cached zstd decoder
+	if b.parser != nil {
+		b.parser.Close()
+	}
 
 	if b.c != nil {
 		b.c.Close()
@@ -305,11 +373,6 @@ func (b *BinlogSyncer) registerSlave() error {
 		if err = b.c.SetCharset(b.cfg.Charset); err != nil {
 			return errors.Trace(err)
 		}
-	}
-
-	// set read timeout
-	if b.cfg.ReadTimeout > 0 {
-		_ = b.c.SetReadDeadline(utils.Now().Add(b.cfg.ReadTimeout))
 	}
 
 	if b.cfg.RecvBufferSize > 0 {
@@ -393,18 +456,24 @@ func (b *BinlogSyncer) enableSemiSync() error {
 		return nil
 	}
 
-	r, err := b.c.Execute("SHOW VARIABLES LIKE 'rpl_semi_sync_master_enabled';")
+	// MySQL 8.0.26 renamed rpl_semi_sync_master_enabled to
+	// rpl_semi_sync_source_enabled (keeping the old name as an alias) and
+	// 8.4.0 removed the alias, so accept either spelling.
+	r, err := b.c.Execute("SHOW VARIABLES WHERE Variable_name IN ('rpl_semi_sync_master_enabled', 'rpl_semi_sync_source_enabled')")
 	if err != nil {
 		return errors.Trace(err)
 	}
 	s, _ := r.GetString(0, 1)
 	if s != "ON" {
-		b.cfg.Logger.Error("master does not support semi synchronous replication, use no semi-sync")
+		b.cfg.Logger.Error("source does not support semi synchronous replication, use no semi-sync")
 		b.cfg.SemiSyncEnabled = false
 		return nil
 	}
 
-	_, err = b.c.Execute(`SET @rpl_semi_sync_slave = 1;`)
+	// MySQL 8.0.26 also renamed the @rpl_semi_sync_slave session variable
+	// to @rpl_semi_sync_replica. These are user variables, so setting both
+	// is harmless on either server version.
+	_, err = b.c.Execute(`SET @rpl_semi_sync_slave = 1, @rpl_semi_sync_replica = 1;`)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -477,11 +546,12 @@ func (b *BinlogSyncer) StartSync(pos mysql.Position) (*BinlogStreamer, error) {
 }
 
 // StartSyncGTID starts syncing from the `gset` GTIDSet.
+// The syncer keeps its own copy of gset and does not modify the caller's set.
 func (b *BinlogSyncer) StartSyncGTID(gset mysql.GTIDSet) (*BinlogStreamer, error) {
 	b.cfg.Logger.Info("begin to sync binlog from GTID set", slog.Any("GTID set", gset))
 
 	b.prevMySQLGTIDEvent = nil
-	b.prevGset = gset
+	b.prevGset = gset.Clone()
 
 	b.m.Lock()
 	defer b.m.Unlock()
@@ -760,8 +830,24 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 		b.wg.Done()
 	}()
 
+	var readAhead *packetReadAhead
+	defer func() {
+		if readAhead != nil {
+			readAhead.close()
+		}
+	}()
+
 	for {
-		data, err := b.c.ReadPacket()
+		var data []byte
+		var err error
+		if b.cfg.ReadAheadBufferSize > 0 && !b.cfg.SemiSyncEnabled {
+			if readAhead == nil {
+				readAhead = newPacketReadAhead(b.ctx, replicationPacketSource{b.c}, b.cfg.ReadAheadBufferSize)
+			}
+			data, err = readAhead.readPacket()
+		} else {
+			data, err = b.c.ReadPacket()
+		}
 		select {
 		case <-b.ctx.Done():
 			s.close()
@@ -770,7 +856,17 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 		}
 
 		if err != nil {
+			// Join the old producer before resetting parser/position state or
+			// replacing its connection. Pre-read data is never a resume position.
+			if readAhead != nil {
+				readAhead.close()
+				readAhead = nil
+			}
 			b.cfg.Logger.Error(err.Error())
+			if _, fatal := err.(*packetReadPanic); fatal {
+				s.closeWithError(err)
+				return
+			}
 			// we meet connection error, should re-connect again with
 			// last nextPos or nextGTID we got.
 			if len(b.nextPos.Name) == 0 && b.prevGset == nil {
@@ -815,11 +911,6 @@ func (b *BinlogSyncer) onStream(s *BinlogStreamer) {
 
 			// we connect the server and begin to re-sync again.
 			continue
-		}
-
-		// set read timeout
-		if b.cfg.ReadTimeout > 0 {
-			_ = b.c.SetReadDeadline(utils.Now().Add(b.cfg.ReadTimeout))
 		}
 
 		// Reset retry count on successful packet receieve
@@ -899,9 +990,14 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	// Handle event types to update positions and GTID sets
 	switch event := e.Event.(type) {
 	case *RotateEvent:
-		b.nextPos.Name = string(event.NextLogName)
-		b.nextPos.Pos = uint32(event.Position)
-		b.cfg.Logger.Info("rotate to next binlog", slog.String("file", b.nextPos.Name), slog.Uint64("position", uint64(b.nextPos.Pos)))
+		newPos := mysql.Position{Name: string(event.NextLogName), Pos: uint32(event.Position)}
+		// At each rotation the server sends the rotate event from the binlog
+		// followed by an artificial one carrying the same position, so log
+		// only on change to avoid duplicate lines.
+		if b.nextPos != newPos {
+			b.cfg.Logger.Info("rotate to next binlog", slog.String("file", newPos.Name), slog.Uint64("position", uint64(newPos.Pos)))
+		}
+		b.nextPos = newPos
 
 	case *GTIDEvent:
 		if b.prevGset == nil {
@@ -920,7 +1016,8 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 			if err != nil {
 				return errors.Trace(err)
 			}
-			b.prevGset.(*mysql.MysqlGTIDSet).AddGTID(u, b.prevMySQLGTIDEvent.GNO)
+			// The previous event may be a tagged GTID even though this one is not.
+			b.prevGset.(*mysql.MysqlGTIDSet).AddGTIDWithTag(u, b.prevMySQLGTIDEvent.Tag, b.prevMySQLGTIDEvent.GNO)
 		}
 		b.prevMySQLGTIDEvent = event
 	case *GtidTaggedLogEvent:
@@ -968,6 +1065,21 @@ func (b *BinlogSyncer) handleEventAndACK(s *BinlogStreamer, e *BinlogEvent, need
 	case *QueryEvent:
 		if !b.cfg.DiscardGTIDSet {
 			event.GSet = b.getCurrentGtidSet()
+		}
+
+	case *TransactionPayloadEvent:
+		// XID/Query decoded from compressed payload need GTID set attached,
+		// same as their uncompressed counterparts above; GTID event precedes
+		// payload uncompressed, so currGset already covers this transaction
+		if !b.cfg.DiscardGTIDSet {
+			for _, inner := range event.Events {
+				switch innerEvent := inner.Event.(type) {
+				case *XIDEvent:
+					innerEvent.GSet = b.getCurrentGtidSet()
+				case *QueryEvent:
+					innerEvent.GSet = b.getCurrentGtidSet()
+				}
+			}
 		}
 	}
 
