@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/pingcap/errors"
 
 	"github.com/go-mysql-org/go-mysql/utils"
@@ -37,10 +38,24 @@ type BinlogParser struct {
 
 	useDecimal               bool
 	useFloatWithTrailingZero bool
+	renderJSONAsMySQLText    bool
 	ignoreJSONDecodeErr      bool
 	verifyChecksum           bool
 
 	payloadDecoderConcurrency int
+
+	// decoderPool caches the zstd decoder used to decompress
+	// TransactionPayloadEvent payloads. decodePayload runs on the
+	// parser's single stream goroutine, so at most one decoder is in
+	// flight and a capacity-1 channel holds the idle one; keeping it
+	// here instead of a package variable scopes its buffers to the
+	// parser. The channel is created lazily inside getPayloadDecoder;
+	// decoders are built on demand with payloadDecoderConcurrency and
+	// are only ever driven through DecodeAll, which starts no
+	// background goroutines. Close evicts the cached decoder; anything
+	// still cached when the parser becomes unreachable is reclaimed by
+	// GC.
+	decoderPool chan *zstd.Decoder
 
 	rowsEventDecodeFunc func(*RowsEvent, []byte) error
 
@@ -65,6 +80,25 @@ func (p *BinlogParser) Resume() {
 
 func (p *BinlogParser) Reset() {
 	p.format = nil
+}
+
+// Close evicts the decoder cached in decoderPool, releasing its buffers
+// immediately instead of keeping them until the parser itself becomes
+// unreachable. The parser stays usable: the next getPayloadDecoder
+// rebuilds a decoder lazily.
+func (p *BinlogParser) Close() {
+	if p.decoderPool == nil {
+		return
+	}
+	for {
+		select {
+		case d := <-p.decoderPool:
+			d.Close()
+		default:
+			p.decoderPool = nil
+			return
+		}
+	}
 }
 
 type OnEventFunc func(*BinlogEvent) error
@@ -205,6 +239,12 @@ func (p *BinlogParser) SetUseFloatWithTrailingZero(useFloatWithTrailingZero bool
 	p.useFloatWithTrailingZero = useFloatWithTrailingZero
 }
 
+// SetRenderJSONAsMySQLText toggles MySQL-text JSON rendering for RowsEvents.
+// See BinlogSyncerConfig.RenderJSONAsMySQLText for the full rationale.
+func (p *BinlogParser) SetRenderJSONAsMySQLText(renderJSONAsMySQLText bool) {
+	p.renderJSONAsMySQLText = renderJSONAsMySQLText
+}
+
 func (p *BinlogParser) SetIgnoreJSONDecodeError(ignoreJSONDecodeErr bool) {
 	p.ignoreJSONDecodeErr = ignoreJSONDecodeErr
 }
@@ -217,6 +257,63 @@ func (p *BinlogParser) SetFlavor(flavor string) {
 	p.flavor = flavor
 }
 
+// getPayloadDecoder returns a zstd decoder from the parser's decoder
+// cache, building one on first use. Decoder creation can fail, so it
+// happens here where the error can be returned to the caller instead of
+// being hidden inside a lazy constructor. A negative
+// payloadDecoderConcurrency is normalized to 0, meaning zstd's default
+// (GOMAXPROCS). Any option rejection — today only a negative
+// concurrency, but future zstd versions may validate more — is returned
+// as an error instead of being swallowed.
+func (p *BinlogParser) getPayloadDecoder() (*zstd.Decoder, error) {
+	if p.decoderPool == nil {
+		p.decoderPool = make(chan *zstd.Decoder, 1)
+	}
+
+	select {
+	case d := <-p.decoderPool:
+		return d, nil
+	default:
+	}
+
+	concurrency := p.payloadDecoderConcurrency
+	concurrency = max(concurrency, 0)
+	d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(concurrency))
+	if err != nil {
+		return nil, errors.Wrapf(err, "create zstd payload decoder with concurrency %d", concurrency)
+	}
+	if d == nil {
+		return nil, errors.Errorf("zstd.NewReader returned nil decoder without error, concurrency %d", concurrency)
+	}
+	return d, nil
+}
+
+// putPayloadDecoder returns a decoder to the parser's decoder cache after
+// a successful decode; it is the counterpart of getPayloadDecoder. A
+// decoder that cannot be cached is closed and dropped, never silently
+// left to the GC. On a decode failure, do not call it: close and drop
+// the decoder instead, mirroring the conservative handling in
+// decodePayload.
+func (p *BinlogParser) putPayloadDecoder(d *zstd.Decoder) {
+	if d == nil {
+		return
+	}
+	if p.decoderPool == nil {
+		// cache evicted by Close; close and drop
+		d.Close()
+		return
+	}
+	select {
+	case p.decoderPool <- d:
+	default:
+		// slot already holds an idle decoder; close and drop the extra one
+		d.Close()
+	}
+}
+
+// SetPayloadDecoderConcurrency sets the concurrency for zstd decoders
+// used to decompress TransactionPayloadEvent payloads. Zero means the
+// zstd default (GOMAXPROCS); negative values are treated as zero.
 func (p *BinlogParser) SetPayloadDecoderConcurrency(concurrency int) {
 	p.payloadDecoderConcurrency = concurrency
 }
@@ -227,6 +324,30 @@ func (p *BinlogParser) SetRowsEventDecodeFunc(rowsEventDecodeFunc func(*RowsEven
 
 func (p *BinlogParser) SetTableMapOptionalMetaDecodeFunc(tableMapOptionalMetaDecondeFunc func([]byte) error) {
 	p.tableMapOptionalMetaDecodeFunc = tableMapOptionalMetaDecondeFunc
+}
+
+// cloneForPayloadDecode returns a new BinlogParser that inherits the
+// caller's user-settable decode options (UseDecimal, RenderJSONAsMySQLText,
+// ParseTime, etc.) but with checksum verification disabled and a fresh
+// tables map. It is used to parse the events nested inside a
+// TRANSACTION_PAYLOAD_EVENT, so that those rows decode with the same
+// options as uncompressed rows.
+func (p *BinlogParser) cloneForPayloadDecode() *BinlogParser {
+	inner := NewBinlogParser()
+	inner.flavor = p.flavor
+	inner.rawMode = p.rawMode
+	inner.parseTime = p.parseTime
+	inner.timestampStringLocation = p.timestampStringLocation
+	inner.useDecimal = p.useDecimal
+	inner.useFloatWithTrailingZero = p.useFloatWithTrailingZero
+	inner.renderJSONAsMySQLText = p.renderJSONAsMySQLText
+	inner.ignoreJSONDecodeErr = p.ignoreJSONDecodeErr
+	// verifyChecksum is intentionally left at the zero value: nested
+	// events do not carry their own checksum trailers.
+	inner.payloadDecoderConcurrency = p.payloadDecoderConcurrency
+	inner.rowsEventDecodeFunc = p.rowsEventDecodeFunc
+	inner.tableMapOptionalMetaDecodeFunc = p.tableMapOptionalMetaDecodeFunc
+	return inner
 }
 
 func (p *BinlogParser) parseHeader(data []byte) (*EventHeader, error) {
@@ -247,6 +368,9 @@ func (p *BinlogParser) parseEvent(h *EventHeader, data []byte, rawData []byte) (
 		e = p.format
 	} else {
 		if p.format != nil && p.format.ChecksumAlgorithm == BINLOG_CHECKSUM_ALG_CRC32 {
+			if len(data) < BinlogChecksumLength {
+				return nil, fmt.Errorf("invalid event %v, log pos %d: body is %d bytes, too short for the %d-byte checksum", h.EventType, h.LogPos, len(data), BinlogChecksumLength)
+			}
 			err := p.verifyCrc32Checksum(rawData)
 			if err != nil {
 				return nil, fmt.Errorf("failed checksum for %v, log pos %d: %v", h.EventType, h.LogPos, err)
@@ -356,6 +480,10 @@ func (p *BinlogParser) parseEvent(h *EventHeader, data []byte, rawData []byte) (
 		p.tables[te.TableID] = te
 	}
 
+	if tpe, ok := e.(*TransactionPayloadEvent); ok {
+		tpe.stampInnerEventPositions(h)
+	}
+
 	if re, ok := e.(*RowsEvent); ok {
 		if (re.Flags & RowsEventStmtEndFlag) > 0 {
 			// Refer https://github.com/alibaba/canal/blob/38cc81b7dab29b51371096fb6763ca3a8432ffee/dbsync/src/main/java/com/taobao/tddl/dbsync/binlog/event/RowsLogEvent.java#L176
@@ -432,6 +560,7 @@ func (p *BinlogParser) newRowsEvent(h *EventHeader) *RowsEvent {
 	e.timestampStringLocation = p.timestampStringLocation
 	e.useDecimal = p.useDecimal
 	e.useFloatWithTrailingZero = p.useFloatWithTrailingZero
+	e.renderJSONAsMySQLText = p.renderJSONAsMySQLText
 	e.ignoreJSONDecodeErr = p.ignoreJSONDecodeErr
 
 	switch h.EventType {
@@ -476,7 +605,7 @@ func (p *BinlogParser) newRowsEvent(h *EventHeader) *RowsEvent {
 func (p *BinlogParser) newTransactionPayloadEvent() *TransactionPayloadEvent {
 	e := &TransactionPayloadEvent{}
 	e.format = *p.format
-	e.concurrency = p.payloadDecoderConcurrency
+	e.parent = p
 
 	return e
 }
